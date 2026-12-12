@@ -1,0 +1,26 @@
+base_currency: PLN
+positions:
+  - ticker: EUNL.DE
+    name: iShares Core MSCI World
+    qty: 10.0
+    currency: EUR
+  - ticker: EIMI.L
+    name: iShares Core MSCI EM IMI
+    qty: 10.0
+    currency: USD
+  - ticker: VBTC.DE
+    name: VanEck Bitcoin ETN
+    qty: 10.0
+    currency: EUR
+  - ticker: PPFB.DE
+    name: iShares Physical Gold ETC
+    qty: 5.0
+    currency: EUR
+  - ticker: ETFBS80TR.WA
+    name: Beta ETF sWIG80TR
+    qty: 2.0
+    currency: PLN
+  - ticker: ETFBNQ3LV.WA
+    name: Beta ETF Nasdaq-100 3xLev
+    qty: 1.0
+    currency: PLN
