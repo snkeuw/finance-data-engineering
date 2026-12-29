@@ -4,23 +4,29 @@ positions:
     name: iShares Core MSCI World
     qty: 10.0
     currency: EUR
+    target_weight_pct: 42.5
   - ticker: EIMI.L
     name: iShares Core MSCI EM IMI
     qty: 10.0
     currency: USD
+    target_weight_pct: 20.0
   - ticker: VBTC.DE
     name: VanEck Bitcoin ETN
     qty: 10.0
     currency: EUR
+    target_weight_pct: 17.5
   - ticker: PPFB.DE
     name: iShares Physical Gold ETC
     qty: 5.0
     currency: EUR
+    target_weight_pct: 10.0
   - ticker: ETFBS80TR.WA
     name: Beta ETF sWIG80TR
     qty: 2.0
     currency: PLN
+    target_weight_pct: 5.0
   - ticker: ETFBNQ3LV.WA
     name: Beta ETF Nasdaq-100 3xLev
     qty: 1.0
     currency: PLN
+    target_weight_pct: 5.0

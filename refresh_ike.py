@@ -1,0 +1,301 @@
+import argparse
+import base64
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.service.catalog import VolumeType
+from databricks.sdk.service.dashboards import Dashboard
+from databricks.sdk.service.jobs import NotebookTask, Source, Task
+from databricks.sdk.service.workspace import ImportFormat, Language
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parent
+STAGE_DIR = ROOT_DIR / "data" / "snowflake_stage"
+NOTEBOOK_LOCAL = ROOT_DIR / "03_azure_databricks" / "notebooks" / "04_ike_1y_risk.py"
+
+JOB_NAME = "ike-1y-risk-refresh"
+DASHBOARD_NAME = "IKE Portfolio Risk & Rebalancing"
+
+
+def ensure_volume(w: WorkspaceClient, catalog: str, schema: str, volume: str) -> None:
+    existing = {v.name for v in w.volumes.list(catalog_name=catalog, schema_name=schema)}
+    if volume not in existing:
+        w.volumes.create(
+            catalog_name=catalog,
+            schema_name=schema,
+            name=volume,
+            volume_type=VolumeType.MANAGED,
+        )
+
+
+def build_dashboard_spec() -> dict:
+    return {
+        "datasets": [
+            {
+                "name": "ds_summary",
+                "displayName": "Risk Summary",
+                "query": "SELECT * FROM workspace.default.gold_ike_risk_summary",
+            },
+            {
+                "name": "ds_assets",
+                "displayName": "Assets & Rebalancing",
+                "query": "SELECT * FROM workspace.default.gold_ike_risk_assets ORDER BY risk_contrib_pct DESC",
+            },
+            {
+                "name": "ds_curve",
+                "displayName": "Equity Curve (1Y)",
+                "query": "SELECT * FROM workspace.default.gold_ike_equity_curve ORDER BY trade_date",
+            },
+        ],
+        "pages": [
+            {
+                "name": "ike_overview",
+                "displayName": "IKE Risk & Rebalancing",
+                "layout": [
+                    {
+                        "widget": {
+                            "name": "kpi_value",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_summary", "fields": [{"name": "latest_value_pln", "expression": "`latest_value_pln`"}], "disaggregated": True}}],
+                            "spec": {"version": 2, "widgetType": "counter", "encodings": {"value": {"fieldName": "latest_value_pln", "displayName": "IKE Value (PLN)"}}, "frame": {"showTitle": True, "title": "IKE Value (PLN)"}},
+                        },
+                        "position": {"x": 0, "y": 0, "width": 2, "height": 3},
+                    },
+                    {
+                        "widget": {
+                            "name": "kpi_var95",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_summary", "fields": [{"name": "var_95_1d_pln", "expression": "`var_95_1d_pln`"}], "disaggregated": True}}],
+                            "spec": {"version": 2, "widgetType": "counter", "encodings": {"value": {"fieldName": "var_95_1d_pln", "displayName": "VaR 95% 1D (PLN)"}}, "frame": {"showTitle": True, "title": "VaR 95% 1D (PLN)"}},
+                        },
+                        "position": {"x": 2, "y": 0, "width": 2, "height": 3},
+                    },
+                    {
+                        "widget": {
+                            "name": "kpi_cvar95",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_summary", "fields": [{"name": "cvar_95_1d_pln", "expression": "`cvar_95_1d_pln`"}], "disaggregated": True}}],
+                            "spec": {"version": 2, "widgetType": "counter", "encodings": {"value": {"fieldName": "cvar_95_1d_pln", "displayName": "CVaR 95% 1D (PLN)"}}, "frame": {"showTitle": True, "title": "CVaR 95% 1D (PLN)"}},
+                        },
+                        "position": {"x": 4, "y": 0, "width": 1, "height": 3},
+                    },
+                    {
+                        "widget": {
+                            "name": "kpi_mdd",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_summary", "fields": [{"name": "max_drawdown_pct", "expression": "`max_drawdown_pct`"}], "disaggregated": True}}],
+                            "spec": {"version": 2, "widgetType": "counter", "encodings": {"value": {"fieldName": "max_drawdown_pct", "displayName": "Max Drawdown (%)"}}, "frame": {"showTitle": True, "title": "Max Drawdown (%)"}},
+                        },
+                        "position": {"x": 5, "y": 0, "width": 1, "height": 3},
+                    },
+                    {
+                        "widget": {
+                            "name": "equity_curve",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_curve", "fields": [{"name": "trade_date", "expression": "`trade_date`"}, {"name": "total_value_pln", "expression": "`total_value_pln`"}], "disaggregated": True}}],
+                            "spec": {
+                                "version": 3,
+                                "widgetType": "line",
+                                "encodings": {
+                                    "x": {"fieldName": "trade_date", "scale": {"type": "temporal"}, "displayName": "Date"},
+                                    "y": {"fieldName": "total_value_pln", "scale": {"type": "quantitative"}, "displayName": "Value (PLN)"},
+                                },
+                                "frame": {"showTitle": True, "title": "Portfolio Value (1Y, Current Holdings, PLN)"},
+                            },
+                        },
+                        "position": {"x": 0, "y": 3, "width": 6, "height": 5},
+                    },
+                    {
+                        "widget": {
+                            "name": "bar_weight",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_assets", "fields": [{"name": "ticker", "expression": "`ticker`"}, {"name": "weight_pct", "expression": "`weight_pct`"}], "disaggregated": True}}],
+                            "spec": {
+                                "version": 3,
+                                "widgetType": "bar",
+                                "encodings": {
+                                    "x": {"fieldName": "ticker", "scale": {"type": "categorical"}, "displayName": "Ticker"},
+                                    "y": {"fieldName": "weight_pct", "scale": {"type": "quantitative"}, "displayName": "Weight (%)"},
+                                },
+                                "frame": {"showTitle": True, "title": "Capital Weight (%)"},
+                            },
+                        },
+                        "position": {"x": 0, "y": 8, "width": 3, "height": 5},
+                    },
+                    {
+                        "widget": {
+                            "name": "bar_risk",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_assets", "fields": [{"name": "ticker", "expression": "`ticker`"}, {"name": "risk_contrib_pct", "expression": "`risk_contrib_pct`"}], "disaggregated": True}}],
+                            "spec": {
+                                "version": 3,
+                                "widgetType": "bar",
+                                "encodings": {
+                                    "x": {"fieldName": "ticker", "scale": {"type": "categorical"}, "displayName": "Ticker"},
+                                    "y": {"fieldName": "risk_contrib_pct", "scale": {"type": "quantitative"}, "displayName": "Risk Contrib (%)"},
+                                },
+                                "frame": {"showTitle": True, "title": "Risk Contribution (%)"},
+                            },
+                        },
+                        "position": {"x": 3, "y": 8, "width": 3, "height": 5},
+                    },
+                    {
+                        "widget": {
+                            "name": "tbl_rebalance",
+                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_assets", "fields": [
+                                {"name": "ticker", "expression": "`ticker`"},
+                                {"name": "latest_value_pln", "expression": "`latest_value_pln`"},
+                                {"name": "weight_pct", "expression": "`weight_pct`"},
+                                {"name": "target_weight_pct", "expression": "`target_weight_pct`"},
+                                {"name": "diff_vs_target_pct", "expression": "`diff_vs_target_pct`"},
+                                {"name": "rebalance_gap_pln", "expression": "`rebalance_gap_pln`"},
+                                {"name": "risk_contrib_pct", "expression": "`risk_contrib_pct`"},
+                                {"name": "pln_vol_pct", "expression": "`pln_vol_pct`"},
+                                {"name": "asset_max_dd_pct", "expression": "`asset_max_dd_pct`"},
+                            ], "disaggregated": True}}],
+                            "spec": {
+                                "version": 2,
+                                "widgetType": "table",
+                                "encodings": {"columns": [
+                                    {"fieldName": "ticker", "displayName": "Ticker"},
+                                    {"fieldName": "latest_value_pln", "displayName": "Value (PLN)"},
+                                    {"fieldName": "weight_pct", "displayName": "Current %"},
+                                    {"fieldName": "target_weight_pct", "displayName": "Target %"},
+                                    {"fieldName": "diff_vs_target_pct", "displayName": "Diff %"},
+                                    {"fieldName": "rebalance_gap_pln", "displayName": "Gap (PLN) +buy"},
+                                    {"fieldName": "risk_contrib_pct", "displayName": "Risk %"},
+                                    {"fieldName": "pln_vol_pct", "displayName": "Vol %"},
+                                    {"fieldName": "asset_max_dd_pct", "displayName": "Max DD %"},
+                                ]},
+                                "frame": {"showTitle": True, "title": "Rebalancing & Risk Breakdown (positive Gap = underweight)"},
+                            },
+                        },
+                        "position": {"x": 0, "y": 13, "width": 6, "height": 5},
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def ensure_dashboard(w: WorkspaceClient, ws_dir: str, host: str) -> str:
+    whs = list(w.warehouses.list())
+    if not whs:
+        raise RuntimeError("No SQL Warehouse found in Databricks workspace.")
+    wh_id = whs[0].id
+
+    existing = [d for d in w.lakeview.list() if d.display_name == DASHBOARD_NAME]
+    if existing:
+        dash_id = existing[0].dashboard_id
+        cur = w.lakeview.get(dash_id)
+        w.lakeview.update(
+            dashboard_id=dash_id,
+            dashboard=Dashboard(
+                display_name=DASHBOARD_NAME,
+                serialized_dashboard=json.dumps(build_dashboard_spec()),
+                etag=cur.etag,
+            ),
+        )
+        w.lakeview.publish(dashboard_id=dash_id, warehouse_id=wh_id, embed_credentials=True)
+        print(f"[UPDATED & PUBLISHED DASHBOARD] {DASHBOARD_NAME} (id={dash_id})")
+    else:
+        created = w.lakeview.create(
+            Dashboard(
+                display_name=DASHBOARD_NAME,
+                parent_path=ws_dir,
+                serialized_dashboard=json.dumps(build_dashboard_spec()),
+            )
+        )
+        dash_id = created.dashboard_id
+        w.lakeview.publish(dashboard_id=dash_id, warehouse_id=wh_id, embed_credentials=True)
+        print(f"[CREATED & PUBLISHED DASHBOARD] {DASHBOARD_NAME} (id={dash_id})")
+    return f"{host}/dashboardsv3/{dash_id}/published"
+
+
+def print_table(title: str, rows: list[dict]) -> None:
+    print(f"\n=== {title} ===")
+    if not rows:
+        print("(empty)")
+        return
+    cols = list(rows[0].keys())
+    widths = {c: max(len(c), max(len(str(r.get(c, ""))) for r in rows)) for c in cols}
+    print(" | ".join(c.ljust(widths[c]) for c in cols))
+    print("-+-".join("-" * widths[c] for c in cols))
+    for r in rows:
+        print(" | ".join(str(r.get(c, "")).ljust(widths[c]) for c in cols))
+
+
+def main() -> int:
+    load_dotenv(ROOT_DIR / ".env")
+    parser = argparse.ArgumentParser(description="Refresh 1Y IKE risk tables and Databricks AI/BI Dashboard.")
+    parser.add_argument("--dashboard-only", action="store_true", help="Only update and republish the dashboard")
+    args = parser.parse_args()
+
+    host = os.getenv("DATABRICKS_HOST", "").strip().rstrip("/")
+    if host and not host.startswith(("http://", "https://")):
+        host = f"https://{host}"
+    token = os.getenv("DATABRICKS_TOKEN", "").strip()
+    catalog = os.getenv("DATABRICKS_CATALOG", "workspace").strip() or "workspace"
+    schema = os.getenv("DATABRICKS_SCHEMA", "default").strip() or "default"
+    volume = os.getenv("DATABRICKS_VOLUME", "raw_ike").strip() or "raw_ike"
+
+    if not host or not token:
+        print("ERROR: DATABRICKS_HOST or DATABRICKS_TOKEN missing in .env")
+        return 1
+
+    w = WorkspaceClient(host=host, token=token)
+    user = w.current_user.me().user_name
+    ws_dir = f"/Workspace/Users/{user}/ike_de_lab"
+
+    if args.dashboard_only:
+        dash_url = ensure_dashboard(w, ws_dir, host)
+        print(f"\nDashboard URL (bookmark this!):\n  {dash_url}")
+        return 0
+
+    print("[1/4] Fetching fresh 1Y market data for portfolio.yaml...")
+    subprocess.run([sys.executable, str(ROOT_DIR / "04_aws_snowflake" / "prepare_1y_dataset.py")], check=True)
+
+    ensure_volume(w, catalog, schema, volume)
+
+    print("\n[2/4] Uploading 1Y Parquet files to Databricks Volume...")
+    for fname in ("market_prices_1y.parquet", "portfolio_positions.parquet"):
+        p = STAGE_DIR / fname
+        remote = f"/Volumes/{catalog}/{schema}/{volume}/risk_1y/{fname}"
+        with p.open("rb") as f:
+            w.files.upload(file_path=remote, contents=f, overwrite=True)
+        print(f"[UPLOADED] {remote} ({p.stat().st_size:,} B)")
+
+    nb_remote = f"{ws_dir}/04_ike_1y_risk"
+    w.workspace.mkdirs(ws_dir)
+    w.workspace.import_(
+        path=nb_remote,
+        content=base64.b64encode(NOTEBOOK_LOCAL.read_bytes()).decode("utf-8"),
+        format=ImportFormat.SOURCE,
+        language=Language.PYTHON,
+        overwrite=True,
+    )
+
+    existing_jobs = list(w.jobs.list(name=JOB_NAME))
+    if existing_jobs:
+        job_id = existing_jobs[0].job_id
+    else:
+        job_id = w.jobs.create(
+            name=JOB_NAME,
+            tasks=[Task(task_key="risk_1y", notebook_task=NotebookTask(notebook_path=nb_remote, source=Source.WORKSPACE))],
+        ).job_id
+
+    print(f"\n[3/4] Running Databricks job '{JOB_NAME}' (serverless)...")
+    run = w.jobs.run_now(job_id=job_id).result()
+    print(f"[DONE] state={run.state.result_state} | run_id={run.run_id}")
+
+    task_run_id = run.tasks[0].run_id
+    out = w.jobs.get_run_output(run_id=task_run_id)
+    payload = json.loads(out.notebook_output.result)
+    print_table("gold_ike_risk_summary (1Y)", payload["summary"])
+    print_table("gold_ike_risk_assets (Rebalancing & Risk)", payload["assets"])
+
+    print("\n[4/4] Ensuring published Databricks AI/BI Dashboard...")
+    dash_url = ensure_dashboard(w, ws_dir, host)
+    print(f"\nDashboard URL (bookmark this!):\n  {dash_url}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
