@@ -37,3 +37,5 @@ flowchart LR
     AF --> S3 --> SF
 ```
 
+<img width="2560" height="1142" alt="c61be4f81dbd0e8b85f39714e6fdcbe0" src="https://github.com/user-attachments/assets/30bd7fd9-34fb-4580-92e9-758d6015a7ac" />
+
