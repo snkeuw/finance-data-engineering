@@ -1,6 +1,6 @@
 # My Portfolio Tracker&Analytics (Data Engineering)
 
-This is a small project I made to level up my skills in data engineering tools. This includes Apache Kafka, Docker, Microsoft Azure, Databricks, AWS, Snowflake
+This is a small project I made to level up my skills in data engineering tools. This includes Apache Kafka, Docker, Microsoft Azure, Databricks, AWS, Snowflake. It's based on my real life retirement account portfolio.
 
 ## Architecture
 
