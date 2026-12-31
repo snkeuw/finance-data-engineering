@@ -1,0 +1,44 @@
+name: Daily IKE Risk & Deposit Split
+
+on:
+  schedule:
+    # 17:30 UTC (18:30 CET / 19:30 CEST), Mon-Fri after GPW/Xetra/LSE close
+    - cron: "30 17 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      deposit_pln:
+        description: "Kwota wpłaty w PLN (np. 500, 1200)"
+        required: true
+        default: "500"
+        type: string
+      send_discord:
+        description: "Wysłać split na Discorda?"
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  run-ike-pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install minimal dependencies
+        run: pip install --no-cache-dir yfinance pandas pyarrow pyyaml databricks-sdk python-dotenv requests
+      - name: Trigger Databricks risk & split job
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            NOTIFY_FLAG=""
+            if [ "${{ inputs.send_discord }}" = "true" ]; then
+              NOTIFY_FLAG="--notify"
+            fi
+            python refresh_ike.py --cloud --deposit "${{ inputs.deposit_pln }}" $NOTIFY_FLAG
+          else
+            python refresh_ike.py --cloud --notify-if-deposit-day
+          fi

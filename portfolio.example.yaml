@@ -1,4 +1,5 @@
 base_currency: PLN
+deposit_pln: 500
 positions:
   - ticker: EUNL.DE
     name: iShares Core MSCI World

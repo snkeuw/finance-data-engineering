@@ -1,6 +1,9 @@
 # Databricks notebook source
 import json
 
+dbutils.widgets.text("deposit_pln", "500")
+DEPOSIT_PLN = float(dbutils.widgets.get("deposit_pln"))
+
 PRICES_PATH = "/Volumes/workspace/default/raw_ike/risk_1y/market_prices_1y.parquet"
 POSITIONS_PATH = "/Volumes/workspace/default/raw_ike/risk_1y/portfolio_positions.parquet"
 
@@ -9,7 +12,9 @@ POS_TBL = "workspace.default.ike_1y_positions"
 SILVER_TBL = "workspace.default.ike_1y_silver"
 CURVE_TBL = "workspace.default.gold_ike_equity_curve"
 SUMMARY_TBL = "workspace.default.gold_ike_risk_summary"
+HISTORY_TBL = "workspace.default.gold_ike_risk_history"
 ASSETS_TBL = "workspace.default.gold_ike_risk_assets"
+DEPOSIT_TBL = "workspace.default.gold_ike_deposit_plan"
 
 (
     spark.read.parquet(PRICES_PATH)
@@ -29,8 +34,17 @@ ASSETS_TBL = "workspace.default.gold_ike_risk_assets"
 
 spark.sql(f"""
 CREATE OR REPLACE TABLE {SILVER_TBL} AS
-WITH dates AS (
-  SELECT DISTINCT CAST(trade_date AS DATE) AS trade_date FROM {PRICES_TBL}
+WITH common_start AS (
+  SELECT MAX(min_d) AS start_date
+  FROM (
+    SELECT ticker, MIN(CAST(trade_date AS DATE)) AS min_d
+    FROM {PRICES_TBL}
+    GROUP BY ticker
+  )
+),
+dates AS (
+  SELECT DISTINCT CAST(trade_date AS DATE) AS trade_date
+  FROM {PRICES_TBL}
 ),
 grid AS (
   SELECT d.trade_date, p.ticker, p.name, p.currency, p.qty, p.target_weight_pct
@@ -52,20 +66,26 @@ joined AS (
   FROM grid g
   LEFT JOIN {PRICES_TBL} m
     ON g.trade_date = CAST(m.trade_date AS DATE) AND g.ticker = m.ticker
+),
+filled AS (
+  SELECT
+    trade_date,
+    ticker,
+    name,
+    currency,
+    qty,
+    target_weight_pct,
+    is_carried_forward,
+    LAST(close_native, true) OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS close_native,
+    LAST(fx_to_pln, true)    OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS fx_to_pln,
+    LAST(price_pln, true)    OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS price_pln,
+    LAST(price_pln, true)    OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) * qty AS value_pln
+  FROM joined
 )
-SELECT
-  trade_date,
-  ticker,
-  name,
-  currency,
-  qty,
-  target_weight_pct,
-  is_carried_forward,
-  LAST(close_native, true) OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS close_native,
-  LAST(fx_to_pln, true)    OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS fx_to_pln,
-  LAST(price_pln, true)    OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS price_pln,
-  LAST(price_pln, true)    OVER (PARTITION BY ticker ORDER BY trade_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) * qty AS value_pln
-FROM joined
+SELECT f.*
+FROM filled f
+CROSS JOIN common_start cs
+WHERE f.trade_date >= cs.start_date
 """)
 
 spark.sql(f"""
@@ -131,6 +151,22 @@ CROSS JOIN latest l
 GROUP BY l.as_of_date, l.latest_value_pln
 """)
 
+# Append/upsert daily risk snapshot into Delta history table (idempotent per as_of_date)
+if not spark.catalog.tableExists(HISTORY_TBL):
+    spark.sql(f"""
+        CREATE TABLE {HISTORY_TBL} AS
+        SELECT *, CURRENT_TIMESTAMP() AS refreshed_at
+        FROM {SUMMARY_TBL}
+    """)
+else:
+    spark.sql(f"""
+        MERGE INTO {HISTORY_TBL} AS t
+        USING (SELECT *, CURRENT_TIMESTAMP() AS refreshed_at FROM {SUMMARY_TBL}) AS s
+        ON t.as_of_date = s.as_of_date
+        WHEN MATCHED THEN UPDATE SET *
+        WHEN NOT MATCHED THEN INSERT *
+    """)
+
 spark.sql(f"""
 CREATE OR REPLACE TABLE {ASSETS_TBL} AS
 WITH asset_series AS (
@@ -192,8 +228,67 @@ GROUP BY a.ticker, a.name, a.currency
 ORDER BY risk_contrib_pct DESC
 """)
 
+# Buy-only deposit split (no selling): allocates DEPOSIT_PLN proportionally to post-deposit shortfalls
+spark.sql(f"""
+CREATE OR REPLACE TABLE {DEPOSIT_TBL} AS
+WITH latest_pos AS (
+  SELECT
+    ticker,
+    name,
+    currency,
+    price_pln AS latest_price_pln,
+    value_pln AS latest_value_pln,
+    target_weight_pct,
+    SUM(value_pln) OVER () AS current_total_pln
+  FROM {SILVER_TBL}
+  WHERE trade_date = (SELECT MAX(trade_date) FROM {SILVER_TBL})
+),
+shortfalls AS (
+  SELECT
+    *,
+    GREATEST(0.0, (target_weight_pct / 100.0) * (current_total_pln + {DEPOSIT_PLN}) - latest_value_pln) AS raw_shortfall_pln
+  FROM latest_pos
+),
+totals AS (
+  SELECT SUM(raw_shortfall_pln) AS total_shortfall_pln FROM shortfalls
+),
+allocated AS (
+  SELECT
+    s.ticker,
+    s.name,
+    s.currency,
+    ROUND(s.latest_price_pln, 2) AS latest_price_pln,
+    ROUND(s.latest_value_pln / s.current_total_pln * 100, 2) AS current_weight_pct,
+    ROUND(s.target_weight_pct, 2) AS target_weight_pct,
+    CASE
+      WHEN t.total_shortfall_pln > 0 THEN ROUND({DEPOSIT_PLN} * s.raw_shortfall_pln / t.total_shortfall_pln, 2)
+      ELSE ROUND({DEPOSIT_PLN} * s.target_weight_pct / 100.0, 2)
+    END AS buy_pln,
+    s.latest_value_pln,
+    s.current_total_pln
+  FROM shortfalls s
+  CROSS JOIN totals t
+)
+SELECT
+  {DEPOSIT_PLN} AS deposit_pln,
+  ticker,
+  name,
+  currency,
+  latest_price_pln,
+  current_weight_pct,
+  target_weight_pct,
+  buy_pln,
+  ROUND(buy_pln / NULLIF(latest_price_pln, 0), 4) AS est_qty_to_buy,
+  ROUND((latest_value_pln + buy_pln) / (current_total_pln + {DEPOSIT_PLN}) * 100, 2) AS new_weight_pct
+FROM allocated
+ORDER BY buy_pln DESC, ticker
+""")
+
 payload = {
+    "deposit_pln": DEPOSIT_PLN,
     "summary": [r.asDict() for r in spark.table(SUMMARY_TBL).collect()],
     "assets": [r.asDict() for r in spark.table(ASSETS_TBL).collect()],
+    "deposit_plan": [r.asDict() for r in spark.table(DEPOSIT_TBL).collect()],
+    "history_rows": int(spark.table(HISTORY_TBL).count()),
 }
 dbutils.notebook.exit(json.dumps(payload, default=str))

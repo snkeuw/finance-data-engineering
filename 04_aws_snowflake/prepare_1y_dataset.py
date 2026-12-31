@@ -1,3 +1,4 @@
+import argparse
 import sys
 from pathlib import Path
 
@@ -14,7 +15,11 @@ OUT_DIR = ROOT_DIR / "data" / "snowflake_stage"
 
 
 def main() -> None:
-    portfolio = load_portfolio()
+    parser = argparse.ArgumentParser(description="Prepare 1Y market prices and portfolio positions Parquet files.")
+    parser.add_argument("--portfolio", default=None, help="Optional path to portfolio YAML file")
+    args = parser.parse_args()
+
+    portfolio = load_portfolio(Path(args.portfolio) if args.portfolio else None)
     positions = portfolio["positions"]
     currencies = {p["currency"] for p in positions if p["currency"] != "PLN"}
     fx_tickers = {c: f"{c}PLN=X" for c in currencies}
