@@ -66,11 +66,6 @@ def build_dashboard_spec() -> dict:
                 "displayName": "Equity Curve (1Y)",
                 "query": "SELECT * FROM workspace.default.gold_ike_equity_curve ORDER BY trade_date",
             },
-            {
-                "name": "ds_deposit",
-                "displayName": "Deposit Plan",
-                "query": "SELECT * FROM workspace.default.gold_ike_deposit_plan ORDER BY buy_pln DESC",
-            },
         ],
         "pages": [
             {
@@ -189,37 +184,6 @@ def build_dashboard_spec() -> dict:
                             },
                         },
                         "position": {"x": 0, "y": 13, "width": 6, "height": 5},
-                    },
-                    {
-                        "widget": {
-                            "name": "tbl_deposit",
-                            "queries": [{"name": "main_query", "query": {"datasetName": "ds_deposit", "fields": [
-                                {"name": "deposit_pln", "expression": "`deposit_pln`"},
-                                {"name": "ticker", "expression": "`ticker`"},
-                                {"name": "latest_price_pln", "expression": "`latest_price_pln`"},
-                                {"name": "current_weight_pct", "expression": "`current_weight_pct`"},
-                                {"name": "target_weight_pct", "expression": "`target_weight_pct`"},
-                                {"name": "buy_pln", "expression": "`buy_pln`"},
-                                {"name": "est_qty_to_buy", "expression": "`est_qty_to_buy`"},
-                                {"name": "new_weight_pct", "expression": "`new_weight_pct`"},
-                            ], "disaggregated": True}}],
-                            "spec": {
-                                "version": 2,
-                                "widgetType": "table",
-                                "encodings": {"columns": [
-                                    {"fieldName": "ticker", "displayName": "Ticker"},
-                                    {"fieldName": "deposit_pln", "displayName": "Deposit (PLN)"},
-                                    {"fieldName": "buy_pln", "displayName": "Buy (PLN)"},
-                                    {"fieldName": "est_qty_to_buy", "displayName": "~Qty"},
-                                    {"fieldName": "latest_price_pln", "displayName": "Price (PLN)"},
-                                    {"fieldName": "current_weight_pct", "displayName": "Before %"},
-                                    {"fieldName": "new_weight_pct", "displayName": "After %"},
-                                    {"fieldName": "target_weight_pct", "displayName": "Target %"},
-                                ]},
-                                "frame": {"showTitle": True, "title": "Next Deposit Split (buy-only, no selling)"},
-                            },
-                        },
-                        "position": {"x": 0, "y": 18, "width": 6, "height": 5},
                     },
                 ],
             }
