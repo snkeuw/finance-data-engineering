@@ -2,8 +2,8 @@ name: Daily IKE Risk & Deposit Split
 
 on:
   schedule:
-    # 17:30 UTC (18:30 CET / 19:30 CEST), Mon-Fri after GPW/Xetra/LSE close
-    - cron: "30 17 * * 1-5"
+    # 10:30 UTC (11:30 CET / 12:30 CEST), Mon-Fri around midday (off :00 to avoid GitHub cron spikes)
+    - cron: "30 10 * * 1-5"
   workflow_dispatch:
     inputs:
       deposit_pln:
