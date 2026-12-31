@@ -1,0 +1,51 @@
+name: Confirm IKE Deposit
+
+on:
+  workflow_dispatch:
+    inputs:
+      override_qty:
+        description: "Opcjonalne dokładne ilości z XTB (np. EUNL.DE=0.6102, PPFB.DE=0.39). Puste = plan z Discorda"
+        required: false
+        default: ""
+        type: string
+      note:
+        description: "Opcjonalna notatka do księgowania wpłaty"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Tryb testowy (podgląd bez zapisu do Delty, Volume i Discorda)"
+        required: true
+        default: false
+        type: boolean
+
+jobs:
+  confirm-deposit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install minimal dependencies
+        run: pip install --no-cache-dir yfinance pandas pyarrow pyyaml databricks-sdk python-dotenv requests
+      - name: Book deposit into Databricks Delta ledger & refresh portfolio
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          OVERRIDE_QTY: ${{ inputs.override_qty }}
+          TX_NOTE: ${{ inputs.note }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          ARGS=("--cloud")
+          if [ -n "$OVERRIDE_QTY" ]; then
+            ARGS+=("--override-qty" "$OVERRIDE_QTY")
+          fi
+          if [ -n "$TX_NOTE" ]; then
+            ARGS+=("--note" "$TX_NOTE")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+          python confirm_deposit.py "${ARGS[@]}"

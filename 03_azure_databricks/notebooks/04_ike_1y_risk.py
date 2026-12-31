@@ -3,6 +3,8 @@ import json
 
 dbutils.widgets.text("deposit_pln", "500")
 DEPOSIT_PLN = float(dbutils.widgets.get("deposit_pln"))
+dbutils.widgets.text("save_deposit_plan", "true")
+SAVE_DEPOSIT_PLAN = dbutils.widgets.get("save_deposit_plan").strip().lower() == "true"
 
 PRICES_PATH = "/Volumes/workspace/default/raw_ike/risk_1y/market_prices_1y.parquet"
 POSITIONS_PATH = "/Volumes/workspace/default/raw_ike/risk_1y/portfolio_positions.parquet"
@@ -15,6 +17,24 @@ SUMMARY_TBL = "workspace.default.gold_ike_risk_summary"
 HISTORY_TBL = "workspace.default.gold_ike_risk_history"
 ASSETS_TBL = "workspace.default.gold_ike_risk_assets"
 DEPOSIT_TBL = "workspace.default.gold_ike_deposit_plan"
+TX_TBL = "workspace.default.ike_transactions"
+
+spark.sql(f"""
+CREATE TABLE IF NOT EXISTS {TX_TBL} (
+  tx_id STRING,
+  plan_id STRING,
+  tx_date DATE,
+  confirmed_at TIMESTAMP,
+  ticker STRING,
+  name STRING,
+  qty_delta DOUBLE,
+  price_pln DOUBLE,
+  amount_pln DOUBLE,
+  source STRING,
+  note STRING
+)
+USING DELTA
+""")
 
 (
     spark.read.parquet(PRICES_PATH)
@@ -230,8 +250,16 @@ ORDER BY risk_contrib_pct DESC
 
 # Buy-only deposit split (no selling): allocates DEPOSIT_PLN proportionally to post-deposit shortfalls
 spark.sql(f"""
-CREATE OR REPLACE TABLE {DEPOSIT_TBL} AS
-WITH latest_pos AS (
+CREATE OR REPLACE TEMP VIEW v_deposit_plan AS
+WITH plan_meta AS (
+  SELECT
+    as_of_date,
+    CONCAT(CAST(as_of_date AS STRING), '_', DATE_FORMAT(CURRENT_TIMESTAMP(), 'HHmmss')) AS plan_id,
+    CURRENT_TIMESTAMP() AS plan_created_at
+  FROM {SUMMARY_TBL}
+  LIMIT 1
+),
+latest_pos AS (
   SELECT
     ticker,
     name,
@@ -270,25 +298,39 @@ allocated AS (
   CROSS JOIN totals t
 )
 SELECT
+  pm.plan_id,
+  pm.plan_created_at,
+  pm.as_of_date,
   {DEPOSIT_PLN} AS deposit_pln,
-  ticker,
-  name,
-  currency,
-  latest_price_pln,
-  current_weight_pct,
-  target_weight_pct,
-  buy_pln,
-  ROUND(buy_pln / NULLIF(latest_price_pln, 0), 4) AS est_qty_to_buy,
-  ROUND((latest_value_pln + buy_pln) / (current_total_pln + {DEPOSIT_PLN}) * 100, 2) AS new_weight_pct
-FROM allocated
-ORDER BY buy_pln DESC, ticker
+  a.ticker,
+  a.name,
+  a.currency,
+  a.latest_price_pln,
+  a.current_weight_pct,
+  a.target_weight_pct,
+  a.buy_pln,
+  ROUND(a.buy_pln / NULLIF(a.latest_price_pln, 0), 4) AS est_qty_to_buy,
+  ROUND((a.latest_value_pln + a.buy_pln) / (a.current_total_pln + {DEPOSIT_PLN}) * 100, 2) AS new_weight_pct
+FROM allocated a
+CROSS JOIN plan_meta pm
+ORDER BY a.buy_pln DESC, a.ticker
 """)
+
+has_plan_id = spark.catalog.tableExists(DEPOSIT_TBL) and ("plan_id" in spark.table(DEPOSIT_TBL).columns)
+should_save_plan = SAVE_DEPOSIT_PLAN or not has_plan_id
+if should_save_plan:
+    spark.sql(f"CREATE OR REPLACE TABLE {DEPOSIT_TBL} AS SELECT * FROM v_deposit_plan")
+    deposit_plan_rows = [r.asDict() for r in spark.table(DEPOSIT_TBL).collect()]
+else:
+    deposit_plan_rows = [r.asDict() for r in spark.table("v_deposit_plan").collect()]
 
 payload = {
     "deposit_pln": DEPOSIT_PLN,
+    "deposit_plan_saved": bool(should_save_plan),
     "summary": [r.asDict() for r in spark.table(SUMMARY_TBL).collect()],
     "assets": [r.asDict() for r in spark.table(ASSETS_TBL).collect()],
-    "deposit_plan": [r.asDict() for r in spark.table(DEPOSIT_TBL).collect()],
+    "deposit_plan": deposit_plan_rows,
     "history_rows": int(spark.table(HISTORY_TBL).count()),
+    "tx_rows": int(spark.table(TX_TBL).count()),
 }
 dbutils.notebook.exit(json.dumps(payload, default=str))

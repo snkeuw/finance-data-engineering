@@ -257,7 +257,12 @@ def format_discord_message(payload: dict, dash_url: str) -> dict:
                     {"name": "Zmienność (1Y)", "value": f"{s['ann_vol_pct']}%", "inline": True},
                     {"name": "Sharpe (rf=0)", "value": f"{s['sharpe_rf0']}", "inline": True},
                 ],
-                "footer": {"text": f"Obliczone w Databricks | Historia w Delta: {payload['history_rows']} dni"},
+                "footer": {
+                    "text": (
+                        f"Obliczone w Databricks | Historia w Delta: {payload['history_rows']} dni"
+                        + (f" | Plan: {plan[0]['plan_id']}" if plan and plan[0].get("plan_id") else "")
+                    )
+                },
             }
         ]
     }
@@ -373,8 +378,13 @@ def main() -> int:
             tasks=[Task(task_key="risk_1y", notebook_task=NotebookTask(notebook_path=nb_remote, source=Source.WORKSPACE))],
         ).job_id
 
-    print(f"\n[3/4] Running Databricks job '{JOB_NAME}' (serverless, deposit_pln={deposit_pln:.2f})...")
-    run = w.jobs.run_now(job_id=job_id, notebook_params={"deposit_pln": str(deposit_pln)}).result()
+    should_notify = args.notify or (args.notify_if_deposit_day and is_deposit_day())
+    save_plan_flag = "true" if should_notify else "false"
+    print(f"\n[3/4] Running Databricks job '{JOB_NAME}' (serverless, deposit_pln={deposit_pln:.2f}, save_deposit_plan={save_plan_flag})...")
+    run = w.jobs.run_now(
+        job_id=job_id,
+        notebook_params={"deposit_pln": str(deposit_pln), "save_deposit_plan": save_plan_flag},
+    ).result()
     print(f"[DONE] state={run.state.result_state} | run_id={run.run_id}")
 
     task_run_id = run.tasks[0].run_id
@@ -383,13 +393,16 @@ def main() -> int:
     print_table("gold_ike_risk_summary (1Y)", payload["summary"])
     print_table("gold_ike_risk_assets (Rebalancing & Risk)", payload["assets"])
     print_table(f"gold_ike_deposit_plan ({deposit_pln:.2f} PLN)", payload["deposit_plan"])
-    print(f"\nDelta history table 'gold_ike_risk_history' row count: {payload['history_rows']}")
+    plan_status = "saved" if payload.get("deposit_plan_saved") else "preserved (previous plan kept)"
+    print(f"\nDeposit plan table 'gold_ike_deposit_plan': {plan_status}")
+    print(f"Delta history table 'gold_ike_risk_history' row count: {payload['history_rows']}")
+    if "tx_rows" in payload:
+        print(f"Delta transactions ledger 'ike_transactions' row count: {payload['tx_rows']}")
 
     print("\n[4/4] Updating published Databricks AI/BI Dashboard...")
     dash_url = ensure_dashboard(w, ws_dir, host)
     print(f"\nDashboard URL (bookmark this!):\n  {dash_url}")
 
-    should_notify = args.notify or (args.notify_if_deposit_day and is_deposit_day())
     if should_notify:
         send_discord_notification(payload, dash_url)
     elif args.notify_if_deposit_day:
